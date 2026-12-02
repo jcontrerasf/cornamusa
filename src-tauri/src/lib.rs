@@ -65,6 +65,14 @@ impl McpUi for TauriMcpUi {
         let _ = self.0.emit("app://change-draft", &DraftChangeEvent { request_id, change });
         rx
     }
+
+    fn downloads_dir(&self) -> Option<std::path::PathBuf> {
+        self.0.path().download_dir().ok()
+    }
+
+    fn temp_dir(&self) -> Option<std::path::PathBuf> {
+        attachments_dir(&self.0).ok()
+    }
 }
 
 /// Starts or stops the MCP listener to match the setting.
