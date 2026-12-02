@@ -7,8 +7,8 @@ use crate::sanitize::{sanitize_chat_html, sanitize_email_html};
 use crate::threading::{normalize_id, parse_id_list};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use lettre::message::header::ContentType;
-use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::message::header::{ContentTransferEncoding, ContentType};
+use lettre::message::{Attachment, Body, Mailbox, MultiPart, SinglePart};
 use mail_parser::{Address, HeaderValue, Message, MessageParser, MimeHeaders};
 
 #[derive(Debug, Clone, Default)]
@@ -265,6 +265,15 @@ pub fn forwardable_attachments(raw: &[u8]) -> Result<Vec<MemoryAttachment>> {
         .collect())
 }
 
+/// Attachments always go as base64, like most mail clients. Left to lettre, a plain-ASCII
+/// file with short lines (a .stp, .csv, .txt…) goes as 7bit with its bare LF line endings,
+/// which servers reject or rewrite, so the file is lost or altered on the way.
+fn attachment_part(name: String, bytes: Vec<u8>, ct: ContentType) -> SinglePart {
+    let body = Body::new_with_encoding(bytes, ContentTransferEncoding::Base64)
+        .expect("base64 accepts any bytes");
+    Attachment::new(name).body(body, ct)
+}
+
 pub fn build_outgoing(
     account: &Account,
     out: &OutgoingMessage,
@@ -330,11 +339,11 @@ pub fn build_outgoing(
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "adjunto".into());
             let mime = mime_guess::from_path(path).first_or_octet_stream();
             let ct = ContentType::parse(mime.essence_str()).unwrap_or_else(|_| octet());
-            mixed = mixed.singlepart(Attachment::new(name).body(bytes, ct));
+            mixed = mixed.singlepart(attachment_part(name, bytes, ct));
         }
         for att in extra {
             let ct = ContentType::parse(&att.mime_type).unwrap_or_else(|_| octet());
-            mixed = mixed.singlepart(Attachment::new(att.filename).body(att.bytes, ct));
+            mixed = mixed.singlepart(attachment_part(att.filename, att.bytes, ct));
         }
         b.multipart(mixed)
     }
@@ -429,8 +438,9 @@ JVBERi0xLjQK\r\n\
     #[test]
     fn builds_reply_with_attachment() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("notas.txt");
-        std::fs::write(&path, "hola").unwrap();
+        let path = dir.path().join("pieza.stp");
+        let content = b"ISO-10303-21;\nHEADER;\nFILE_NAME('pieza.stp');\nENDSEC;\nEND-ISO-10303-21;\n";
+        std::fs::write(&path, content).unwrap();
         let server = ServerConfig { host: "x".into(), port: 993, security: Security::Tls };
         let account = Account {
             id: "a".into(),
@@ -460,13 +470,19 @@ JVBERi0xLjQK\r\n\
         let raw = String::from_utf8(built.message.formatted()).unwrap();
         assert!(raw.contains("In-Reply-To: <m2@example.com>"));
         assert!(raw.contains("References: <m0@example.com> <m2@example.com>"));
-        assert!(raw.contains("notas.txt"));
+        assert!(raw.contains("pieza.stp"));
+        // Text attachments go as base64, never 7bit with bare LF.
+        assert!(raw.contains("Content-Transfer-Encoding: base64"));
+        assert!(!raw.replace("\r\n", "").contains('\n'), "bare LF in the message");
         assert!(raw.contains(&built.message_id));
         // Round trip through our own parser.
         let parsed = parse_full(raw.as_bytes(), false).unwrap();
         assert_eq!(parsed.headers.subject, "Re: Reunión");
         assert_eq!(parsed.attachments.len(), 1);
         assert_eq!(parsed.chat_text, "Listo");
+        let (name, _, bytes) = attachment(raw.as_bytes(), parsed.attachments[0].index).unwrap();
+        assert_eq!(name, "pieza.stp");
+        assert_eq!(bytes, content, "attachment bytes changed");
     }
 
     #[test]
